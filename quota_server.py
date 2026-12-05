@@ -107,6 +107,8 @@ class Preheater:
             "PREHEAT_AUTO_HISTORY_DAYS", "28"))))
         self.auto_min_events = max(3, int(os.environ.get(
             "PREHEAT_AUTO_MIN_EVENTS", "3")))
+        self.auto_reset_grace_seconds = max(30, int(os.environ.get(
+            "PREHEAT_AUTO_RESET_GRACE_SECONDS", "60")))
         self.turn_timeout_seconds = max(90, int(os.environ.get(
             "PREHEAT_TURN_TIMEOUT_SECONDS", "180")))
         # Explicit setting takes precedence; a probe may persist a safety pin.
@@ -170,7 +172,9 @@ class Preheater:
                 "auto_prediction": self.state.get("auto_prediction"),
                 "auto_prediction_local": self._local_time(
                     (self.state.get("auto_prediction") or {}).get("predicted_at_epoch")),
-                "auto_due_local": self._local_time(self.state.get("auto_due_at"))}
+                "auto_due_local": self._local_time(self.state.get("auto_due_at")),
+                "auto_deferred_until_reset_local": self._local_time(
+                    self.state.get("auto_deferred_until_reset"))}
 
     @staticmethod
     def _local_time(epoch):
@@ -473,14 +477,34 @@ class Preheater:
         self.state["auto_effective_lead_seconds"] = lead_seconds
         self.state["auto_lead_basis"] = prediction.get("lead_basis", "safe_default")
         self.state["auto_duration_hours"] = prediction.get("duration_hours")
-        self.state["auto_due_at"] = (predicted_at - lead_seconds
-                                     if predicted_at is not None else None)
+        base_due_at = (predicted_at - lead_seconds
+                       if predicted_at is not None else None)
+        self.state["auto_due_at"] = base_due_at
+        deferred_prediction = self.state.get("auto_deferred_prediction")
+        deferred_until = self.state.get("auto_deferred_until_reset")
+        if (predicted_at is None or deferred_prediction != predicted_at or
+                not isinstance(deferred_until, (int, float))):
+            self.state.pop("auto_deferred_prediction", None)
+            self.state.pop("auto_deferred_until_reset", None)
         window = collector.payload.get("five_hour") or {}
         reset_at = window.get("reset_at_epoch")
         used = window.get("used_percent")
         if (isinstance(reset_at, (int, float)) and reset_at > now
                 and isinstance(used, (int, float)) and used > 0):
-            self._auto_decision(collector, "active_window")
+            if (isinstance(predicted_at, (int, float)) and
+                    reset_at + self.auto_reset_grace_seconds < predicted_at):
+                deferred_until = reset_at + self.auto_reset_grace_seconds
+                self.state["auto_deferred_prediction"] = predicted_at
+                self.state["auto_deferred_until_reset"] = deferred_until
+                self.state["auto_due_at"] = deferred_until
+                self._auto_decision(collector, "deferred_until_reset")
+            else:
+                # The current window would still be active when the predicted
+                # session starts. A second turn cannot refresh it, so skip
+                # instead of spending credits without moving the window.
+                self.state.pop("auto_deferred_prediction", None)
+                self.state.pop("auto_deferred_until_reset", None)
+                self._auto_decision(collector, "skipped_reset_after_predicted_use")
             return None
         attempted = self.state.get("auto_attempted_prediction")
         retry_count = int(self.state.get("auto_retry_count", 0) or 0)
@@ -507,8 +531,19 @@ class Preheater:
                 self._auto_decision(collector, "retry_window_missed")
                 return None
         else:
-            due_at = self.state["auto_due_at"]
-            if now < due_at or now > due_at + 600:
+            deferred = (self.state.get("auto_deferred_prediction") == predicted_at and
+                         isinstance(self.state.get("auto_deferred_until_reset"), (int, float)))
+            due_at = (self.state["auto_deferred_until_reset"] if deferred
+                      else self.state["auto_due_at"])
+            self.state["auto_due_at"] = due_at
+            if deferred:
+                if now < due_at:
+                    self._auto_decision(collector, "waiting_for_reset")
+                    return None
+                if now >= predicted_at:
+                    self._auto_decision(collector, "reset_window_missed")
+                    return None
+            elif now < due_at or now > due_at + 600:
                 self._auto_decision(collector, "waiting_for_prediction" if now < due_at
                                     else "prediction_window_missed")
                 return None
@@ -540,6 +575,8 @@ class Preheater:
         if isinstance(result, dict) and result.get("ok") is True:
             self.state["auto_retry_count"] = 1
             self.state["auto_retry_after"] = 0
+            self.state.pop("auto_deferred_prediction", None)
+            self.state.pop("auto_deferred_until_reset", None)
             self._auto_decision(collector, "completed")
         return result
 

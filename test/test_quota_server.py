@@ -260,6 +260,49 @@ class AutoPreheatTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(result)
             run.assert_not_called()
 
+    async def test_auto_defers_active_window_until_reset(self):
+        collector = Collector("unused", 60)
+        collector.payload = {"ok": True, "five_hour": {"used_percent": 5, "reset_at_epoch": 2000}}
+        collector.updated = 920
+        with tempfile.TemporaryDirectory() as directory:
+            p = collector.preheater
+            p.state_file = Path(directory) / "state.json"
+            p.auto_mode = "armed"
+            p._prediction_cache = {"predicted_at_epoch": 14000}
+            p._prediction_checked = 10**15
+            with patch("quota_server.time.time", return_value=920), \
+                    patch.object(p, "run", return_value={"ok": True}) as run:
+                result = await p.maybe_auto(collector)
+            self.assertIsNone(result)
+            run.assert_not_called()
+            self.assertEqual(p.state["auto_reason"], "deferred_until_reset")
+            self.assertEqual(p.state["auto_deferred_until_reset"], 2060)
+
+            collector.payload = {"ok": True, "five_hour": {"used_percent": 0, "reset_at_epoch": 2000}}
+            collector.updated = 2060
+            with patch("quota_server.time.time", return_value=2060), \
+                    patch.object(p, "run", return_value={"ok": True}) as run:
+                result = await p.maybe_auto(collector)
+            self.assertEqual(result, {"ok": True})
+            run.assert_awaited_once_with(collector, source="auto")
+
+    async def test_auto_skips_when_reset_follows_predicted_use(self):
+        collector = Collector("unused", 60)
+        collector.payload = {"ok": True, "five_hour": {"used_percent": 5, "reset_at_epoch": 15000}}
+        collector.updated = 920
+        with tempfile.TemporaryDirectory() as directory:
+            p = collector.preheater
+            p.state_file = Path(directory) / "state.json"
+            p.auto_mode = "armed"
+            p._prediction_cache = {"predicted_at_epoch": 14000}
+            p._prediction_checked = 10**15
+            with patch("quota_server.time.time", return_value=920), \
+                    patch.object(p, "run") as run:
+                result = await p.maybe_auto(collector)
+            self.assertIsNone(result)
+            run.assert_not_called()
+            self.assertEqual(p.state["auto_reason"], "skipped_reset_after_predicted_use")
+
     async def test_auto_does_not_treat_empty_future_reset_as_active(self):
         collector = Collector("unused", 60)
         collector.payload = {"ok": True, "five_hour": {

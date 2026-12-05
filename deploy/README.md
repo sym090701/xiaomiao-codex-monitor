@@ -51,7 +51,7 @@ Mac 休眠不会影响服务器继续查询，但服务器本身必须保持开�
 4. 预热产生的归档标记为 `record_type=codex_preheat`，并保存尝试时间；其前后 10 分钟的下降不参与学习，避免学习自己的自动请求。升级前无标记的旧数据只能利用状态文件保留的最近一次预热时间排除，无法精确还原所有旧预热。
 5. 动态估算要求同簇至少 3 个会话各下降至少 10 个百分点、有效采样和会话持续时间均不少于 10 分钟；按整个会话跨度及消耗比例外推 80 个百分点的时长，估计值须在 1～5 小时。提前量限制在 1～4 小时，按 5 分钟取整。长时间平线可延长会话跨度，因此此处不是纯活跃斜率估算。
 
-执行规则：当前快照须新鲜；存在尚未重置且已消耗的 5 小时窗口时跳过。后台每 30 秒检查，首次触发最多延迟 10 分钟；每天最多一个新的预测尝试。失败后默认熔断 30 分钟，仅在确认失败发生于 turn 发送之前时，允许同一预测在重试时间后的 10 分钟内、且预计使用时间之前重试一次。turn 已发送或状态不确定时不自动重试，避免重复请求。
+执行规则：当前快照须新鲜。若预测使用前当前窗口会重置，已被白天使用激活的窗口会记录 `deferred_until_reset`，在重置后默认等待 60 秒再重新检查；只有新窗口仍接近零使用、快照新鲜且尚未进入预测使用时段才执行。若窗口重置时间晚于预测使用时间，则记录 `skipped_reset_after_predicted_use`，不发送无意义的第二个请求。后台每 30 秒检查，首次触发最多延迟 10 分钟；每天最多一个新的预测尝试。失败后默认熔断 30 分钟，仅在确认失败发生于 turn 发送之前时，允许同一预测在重试时间后的 10 分钟内、且预计使用时间之前重试一次。turn 已发送或状态不确定时不自动重试，避免重复请求。
 
 参数可通过 systemd 覆盖，修改后执行 `systemctl daemon-reload && systemctl restart xiaomiao-quota`：
 
@@ -64,7 +64,7 @@ Environment=PREHEAT_AUTO_RETRY_SECONDS=1800
 Environment=PREHEAT_AUTO_DAILY_LIMIT=1
 ```
 
-`armed` 表示允许真实请求，`off` 表示仅保留手动长按 B。状态接口 `/api/preheat/status` 保持原有鉴权，新增 `auto_lead_hours`、`auto_lead_basis`、`auto_duration_hours`、`auto_prediction_local`、`auto_due_local`、`preheat_phase`、`preheat_last_phase`、`auto_retry_count`；`auto_lead_basis=historical_duration` 表示动态倒推，`safe_default` 表示回退 3.5 小时。turn 等待默认 180 秒，可由 `PREHEAT_TURN_TIMEOUT_SECONDS` 覆盖。超时错误会记录为 `TimeoutError@thread_resume`、`TimeoutError@turn_wait` 等阶段标记；同一预测只允许一次 30 分钟后的延迟重试，避免无限重复请求。
+`armed` 表示允许真实请求，`off` 表示仅保留手动长按 B。状态接口 `/api/preheat/status` 保持原有鉴权，新增 `auto_lead_hours`、`auto_lead_basis`、`auto_duration_hours`、`auto_prediction_local`、`auto_due_local`、`auto_deferred_until_reset_local`、`preheat_phase`、`preheat_last_phase`、`auto_retry_count`；`auto_lead_basis=historical_duration` 表示动态倒推，`safe_default` 表示回退 3.5 小时。turn 等待默认 180 秒，可由 `PREHEAT_TURN_TIMEOUT_SECONDS` 覆盖。超时错误会记录为 `TimeoutError@thread_resume`、`TimeoutError@turn_wait` 等阶段标记；同一预测只允许一次 30 分钟后的延迟重试，避免无限重复请求。
 
 预热成本控制为可选项：`PREHEAT_MODEL` 可指定账号 `model/list` 中可用模型，`PREHEAT_REASONING_EFFORT` 可指定其支持的推理档位，`PREHEAT_STANDARD_TIER=1` 强制本次 turn 使用标准速度；不设置则保留原行为。Codex 的模型覆盖可能沿用到同一线程后续 turn，试验工具会在本地状态中写入原模型安全钉选，优先级低于显式环境变量；回退时应明确指定原模型，不要只删除变量。完成事件可记录当前 turn 最后一次模型请求的输入、缓存输入和输出 token；无通知时为 `null`，不是零。缓存输入已包含在总输入中，不能重复相加。日志记录的是 token，不代表账单 credits；多模型请求的 turn 不能将最后一次请求当作总量。
 
