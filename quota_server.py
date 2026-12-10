@@ -196,6 +196,25 @@ class Preheater:
                 "before_remaining": first.get("remaining_percent"),
                 "after_remaining": second.get("remaining_percent")}
 
+    def _timeout_retry_window_unchanged(self, collector, now):
+        failed_at = self.state.get("auto_last_turn_at")
+        updated = collector.updated
+        if (type(failed_at) not in (int, float) or
+                type(updated) not in (int, float) or updated <= failed_at or
+                updated > now):
+            return False
+        assessment = self.state.get("last_window_assessment") or {}
+        before_reset = assessment.get("before_reset")
+        before_remaining = assessment.get("before_remaining")
+        window = collector.payload.get("five_hour") or {}
+        after_reset = window.get("reset_at_epoch")
+        after_remaining = window.get("remaining_percent")
+        if any(type(value) not in (int, float) for value in (
+                before_reset, before_remaining, after_reset, after_remaining)):
+            return False
+        return (abs(before_reset - after_reset) <= 120 and
+                after_remaining >= before_remaining)
+
     def _record_decision(self, collector, event, **fields):
         """Append private, credential-free events to the existing NAS sync spool."""
         try:
@@ -522,13 +541,21 @@ class Preheater:
             return None
         if already_attempted:
             if not self.state.get("auto_retry_eligible", False):
-                self._auto_decision(collector, "uncertain_no_retry")
-                return None
-            if now < retry_after:
+                if self.state.get("auto_last_error") != "TimeoutError@turn_wait":
+                    self._auto_decision(collector, "uncertain_no_retry")
+                    return None
+                if now < retry_after:
+                    self._auto_decision(collector, "retry_cooldown")
+                    return None
+            elif now < retry_after:
                 self._auto_decision(collector, "retry_cooldown")
                 return None
             if now > retry_after + 600 or now >= predicted_at:
                 self._auto_decision(collector, "retry_window_missed")
+                return None
+            if (not self.state.get("auto_retry_eligible", False) and
+                    not self._timeout_retry_window_unchanged(collector, now)):
+                self._auto_decision(collector, "uncertain_no_retry")
                 return None
         else:
             deferred = (self.state.get("auto_deferred_prediction") == predicted_at and
