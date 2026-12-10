@@ -169,11 +169,68 @@ class AutoPreheatTest(unittest.IsolatedAsyncioTestCase):
             p._prediction_checked = 10**15
             p.state.update(auto_attempted_prediction=13520, auto_retry_count=0,
                            auto_last_result="failed", auto_retry_eligible=False,
+                           auto_last_error="RuntimeError@turn_wait",
                            auto_retry_after=2720)
             with patch("quota_server.time.time", return_value=2720), patch.object(p, "run") as run:
                 await p.maybe_auto(collector)
                 run.assert_not_called()
             self.assertEqual(p.state["auto_reason"], "uncertain_no_retry")
+
+    async def test_turn_wait_timeout_retries_once_after_fresh_unchanged_window(self):
+        collector = Collector("unused", 60)
+        collector.payload = {"ok": True, "five_hour": {
+            "used_percent": 0, "remaining_percent": 100, "reset_at_epoch": 900}}
+        collector.updated = 2720
+        with tempfile.TemporaryDirectory() as directory:
+            p = collector.preheater
+            p.state_file = Path(directory) / "state.json"
+            p.auto_mode = "armed"
+            p._prediction_cache = {"predicted_at_epoch": 13520}
+            p._prediction_checked = 10**15
+            p.state.update(auto_attempted_prediction=13520, auto_retry_count=0,
+                           auto_last_result="failed", auto_retry_eligible=False,
+                           auto_last_error="TimeoutError@turn_wait", auto_last_turn_at=2600,
+                           auto_retry_after=2720, failure_cooldown_until=2720,
+                           auto_daily_date="1970-01-01", auto_daily_count=1,
+                           last_window_assessment={"before_reset": 900,
+                                                   "before_remaining": 100})
+            with patch("quota_server.time.time", return_value=2720), \
+                    patch.object(p, "run", return_value={"ok": True}) as run:
+                await p.maybe_auto(collector)
+                await p.maybe_auto(collector)
+                run.assert_awaited_once_with(collector, source="auto")
+            self.assertEqual(p.state["auto_retry_count"], 1)
+            self.assertEqual(p.state["auto_daily_count"], 1)
+
+    async def test_turn_wait_timeout_does_not_retry_if_quota_window_changed(self):
+        cases = [
+            ({"remaining_percent": 100, "reset_at_epoch": 1100}, 2720),
+            ({"remaining_percent": 99.9, "reset_at_epoch": 900}, 2720),
+            ({"remaining_percent": 100, "reset_at_epoch": 900}, 2599),
+        ]
+        for current_window, updated in cases:
+            with self.subTest(current_window=current_window, updated=updated):
+                collector = Collector("unused", 60)
+                collector.payload = {"ok": True, "five_hour": {
+                    "used_percent": 0, **current_window}}
+                collector.updated = updated
+                with tempfile.TemporaryDirectory() as directory:
+                    p = collector.preheater
+                    p.state_file = Path(directory) / "state.json"
+                    p.auto_mode = "armed"
+                    p._prediction_cache = {"predicted_at_epoch": 13520}
+                    p._prediction_checked = 10**15
+                    p.state.update(auto_attempted_prediction=13520, auto_retry_count=0,
+                                   auto_last_result="failed", auto_retry_eligible=False,
+                                   auto_last_error="TimeoutError@turn_wait", auto_last_turn_at=2600,
+                                   auto_retry_after=2720, failure_cooldown_until=2720,
+                                   last_window_assessment={"before_reset": 900,
+                                                           "before_remaining": 100})
+                    with patch("quota_server.time.time", return_value=2720), \
+                            patch.object(p, "run") as run:
+                        await p.maybe_auto(collector)
+                        run.assert_not_called()
+                    self.assertEqual(p.state["auto_reason"], "uncertain_no_retry")
 
     def test_window_assessment_never_claims_activation(self):
         p = Collector("unused", 60).preheater
